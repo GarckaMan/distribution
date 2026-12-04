@@ -157,17 +157,100 @@ steam_scope_reexec_if_needed() {
   fi
 }
 
+steam_backlight_percentage() {
+  local device="${1}" value max
+  value=$(cat "${device}/brightness" 2>/dev/null) || return 1
+  max=$(cat "${device}/max_brightness" 2>/dev/null) || return 1
+  [ -n "${value}" ] && [ -n "${max}" ] && [ "${max}" -gt 0 ] || return 1
+  echo $(( (value * 100 + max / 2) / max ))
+}
+
+steam_brightness_setting_key() {
+  local screen="${1}"
+  if [ "${screen}" -gt 1 ]; then
+    printf 'display.brightness%s' "${screen}"
+  else
+    printf 'display.brightness'
+  fi
+}
+
+# Steam renders to the first output in SDL_VIDEO_DISPLAY_PRIORITY, such as DSI-2,DSI-1.
+# Connectors and backlights are both numbered in the order the DSI hosts probe, so that
+# number also picks the matching entry in /sys/class/backlight.
+steam_primary_screen() {
+  local output="${SDL_VIDEO_DISPLAY_PRIORITY%%,*}"
+  local number="${output##*-}"
+  case "${number}" in
+    ''|*[!0-9]*) echo 1 ;;
+    *) echo "${number}" ;;
+  esac
+}
+
+# Steam has a single brightness slider, keeps it in config.vdf and applies it to the first
+# backlight it finds. Seed it from the setting of the screen the game is shown on, so the
+# slider opens where EmulationStation left it instead of where Steam left it last time.
+steam_brightness_from_settings() {
+  local -a devices
+  local screen key percent config value
+  devices=(/sys/class/backlight/*)
+  [ -d "${devices[0]}" ] || return 0
+  command -v get_setting >/dev/null || . /etc/profile.d/001-functions
+
+  screen=$(steam_primary_screen)
+  key=$(steam_brightness_setting_key "${screen}")
+  percent=$(get_setting "${key}")
+  if [ -z "${percent}" ] && [ -n "${devices[screen - 1]}" ]; then
+    percent=$(steam_backlight_percentage "${devices[screen - 1]}")
+  fi
+  case "${percent}" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+
+  config="/storage/.local/share/Steam/config/config.vdf"
+  [ -f "${config}" ] || return 0
+
+  value=$(awk -v p="${percent}" 'BEGIN { printf "%.6f", p / 100 }')
+  sed -i "s|^\([[:space:]]*\"DisplayBrightness\"[[:space:]]*\)\"[^\"]*\"|\1\"${value}\"|" "${config}"
+}
+
+# After Steam exits, record what the slider left on every panel, so the brightness sliders
+# in EmulationStation show the same values.
+steam_brightness_to_settings() {
+  local -a devices
+  local device screen=0 percent
+  devices=(/sys/class/backlight/*)
+  command -v set_setting >/dev/null || . /etc/profile.d/001-functions
+  for device in "${devices[@]}"; do
+    [ -d "${device}" ] || continue
+    screen=$((screen + 1))
+    percent=$(steam_backlight_percentage "${device}") || continue
+    set_setting "$(steam_brightness_setting_key "${screen}")" "${percent}"
+  done
+}
+
+steam_brightness_redirect_stop() {
+  [ -n "${STEAM_BRIGHTNESS_REDIRECT_PID:-}" ] || return 0
+  kill "${STEAM_BRIGHTNESS_REDIRECT_PID}" 2>/dev/null
+  wait "${STEAM_BRIGHTNESS_REDIRECT_PID}" 2>/dev/null
+  STEAM_BRIGHTNESS_REDIRECT_PID=""
+}
+
 steam_dual_screen_begin() {
+  steam_brightness_from_settings
   if [ "${DEVICE_HAS_DUAL_SCREEN}" = "true" ]; then
     swaymsg 'seat seat1 fallback true'
     PREFER_OUTPUT="--prefer-output $SDL_VIDEO_DISPLAY_PRIORITY"
+    /usr/bin/steam-brightness-redirect &
+    STEAM_BRIGHTNESS_REDIRECT_PID=$!
   fi
 }
 
 steam_dual_screen_end() {
   if [ "${DEVICE_HAS_DUAL_SCREEN}" = "true" ]; then
     swaymsg 'seat seat1 fallback false'
+    steam_brightness_redirect_stop
   fi
+  steam_brightness_to_settings
 }
 
 steam_arm64_binfmt_and_proton_prep() {
@@ -250,6 +333,8 @@ steam_launch_bigpicture() {
     rm -f "${steam_exit_code_file}"
     steam_touch_calibration_end
     trap - EXIT
+    steam_brightness_redirect_stop
+    steam_brightness_to_settings
     systemctl start essway
     exit 0
   else
@@ -261,6 +346,8 @@ steam_launch_bigpicture() {
       FEX /usr/bin/steam -nobigpicture -noverifyfiles -nobootstrapupdate -skipinitialbootstrap -norepairfiles -noshaders ${game_uri:+"$game_uri"}
     steam_touch_calibration_end
     trap - EXIT
+    steam_brightness_redirect_stop
+    steam_brightness_to_settings
     systemctl start essway
     exit 0
   fi
